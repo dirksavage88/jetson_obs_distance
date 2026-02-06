@@ -36,13 +36,21 @@ class JetsonAvoidance :  public rclcpp::Node
     topic_name = "/front/obstacle_distance";
     _frame_id = "laser_frame_front";
    }
-   else if(_obs_array_offset == 18) {
-    topic_name = "/right/obstacle_distance";
-    _frame_id = "laser_frame_right";
+   else if(_obs_array_offset == 12) {
+    topic_name = "/front_right/obstacle_distance";
+    _frame_id = "laser_frame_front_right";
+   }
+   else if(_obs_array_offset == 24) {
+    topic_name = "/rear_right/obstacle_distance";
+    _frame_id = "laser_frame_rear_right";
    }
    else if(_obs_array_offset == 36) {
     topic_name = "/rear/obstacle_distance";
     _frame_id = "laser_frame_rear";
+   }
+   else if(_obs_array_offset == 48) {
+    topic_name = "/rear_left/obstacle_distance";
+    _frame_id = "laser_frame_rear_left";
    }
    else {
     topic_name = "/left/obstacle_distance";
