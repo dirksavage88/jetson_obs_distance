@@ -16,57 +16,40 @@ class JetsonAvoidance :  public rclcpp::Node
   {
     // Declare parameter for i2c bus on jetson (usually 0, 1, or 7)
     this->declare_parameter("i2c_bus", 1);
-    this->declare_parameter("obs_index_offset", 0);
+    this->declare_parameter("channel", 0);
+    this->declare_parameter("num_sensors", 8);
     
-    // Default address is 0x52, or 82 in base 10
-    this->declare_parameter("i2c_addr", 82);
+    // Default address tca9548a is 0xE0, or 224 in base 10
+    this->declare_parameter("i2c_addr", 224);
     
-
-
     // Get the i2c bus
     _i2c_bus = this->get_parameter("i2c_bus").as_int();
+    _num_sens = this->get_parameter("num_sensors").as_int();
+    _channel = this->get_parameter("channel").as_int();
     
-    // If we are running multiple sensors or a sensor not facing forward, get the obstacle distance offset
-    _obs_array_offset = this->get_parameter("obs_index_offset").as_int();
+    std::string topic_name = "/tof_data";
+    _frame_id = "laser_frame";
     
-    std::string topic_name;
-    
-    // Fill the publisher
-   if(_obs_array_offset == 0) {
-    topic_name = "/front/obstacle_distance";
-    _frame_id = "laser_frame_front";
-   }
-   else if(_obs_array_offset == 12) {
-    topic_name = "/front_right/obstacle_distance";
-    _frame_id = "laser_frame_front_right";
-   }
-   else if(_obs_array_offset == 24) {
-    topic_name = "/rear_right/obstacle_distance";
-    _frame_id = "laser_frame_rear_right";
-   }
-   else if(_obs_array_offset == 36) {
-    topic_name = "/rear/obstacle_distance";
-    _frame_id = "laser_frame_rear";
-   }
-   else if(_obs_array_offset == 48) {
-    topic_name = "/rear_left/obstacle_distance";
-    _frame_id = "laser_frame_rear_left";
-   }
-   else {
-    topic_name = "/left/obstacle_distance";
-    _frame_id = "laser_frame_left";
-   }
     _obs_distance_msg = this->create_publisher<sensor_msgs::msg::LaserScan>(topic_name, 10);
     
-    _sensor_address = this->get_parameter("i2c_addr").as_int();
-    // Configure the VL53L5CX
-    SensorInit();
+    _mux_address = this->get_parameter("i2c_addr").as_int();
+    _sensor_address = 82;
+    // I2C Multiplexer
+    _tca9548a_ptr = std::make_unique<TCA9548A>(_i2c_bus, _mux_address);
 
+    // configure the vl53lxx
+    for(uint8_t i = 0; i < static_cast<uint8_t>(_num_sens); ++i) {
+      _tca9548a_ptr->openChannel(i);
+      SensorInit();
+      _tca9548a_ptr->closeChannel(i);
+
+    }
+    
     // only create wall timer if sensor init was successful
-     if(_return_status == 0) {
-     
+    if(_return_status == 0) {
+    
     	_timer = this->create_wall_timer(std::chrono::milliseconds(25), std::bind(&JetsonAvoidance::DistanceReadCB, this));
-     }
+    }
 
   }
 
@@ -83,8 +66,10 @@ class JetsonAvoidance :  public rclcpp::Node
     VL53L5CX_ResultsData _results;
     // Create Timer
     rclcpp::TimerBase::SharedPtr _timer;
+   
+    std::unique_ptr<TCA9548A> _tca9548a_ptr;
     
-    // Constants
+  // Constants
     const uint16_t _OUT_OF_RANGE{401};
     
     // Member variables
@@ -96,9 +81,11 @@ class JetsonAvoidance :  public rclcpp::Node
     uint8_t _signal_qual[8];
     uint8_t _array_vertical_slice{31};
     uint8_t _zone_elements{8};
-    int _sensor_address;
+    uint16_t _sensor_address;
+    int _mux_address;
     int _i2c_bus{1};
-    int _obs_array_offset{0};
+    int _num_sens{6};
+    int _channel{0};
     std::string _frame_id{"laser_frame"};
 };
 
@@ -111,7 +98,7 @@ void JetsonAvoidance::SensorInit()
     switch(sensor_status) {
 
       case SensorState::Uninitialized:
-        _return_status = vl53l5cx_comms_init(&_config.platform, static_cast<char>(_i2c_bus), static_cast<uint16_t>(_sensor_address));
+        _return_status = vl53l5cx_comms_init(&_config.platform, static_cast<char>(_i2c_bus), _sensor_address);
 
         if(_return_status != 0) {
 
@@ -214,120 +201,134 @@ void JetsonAvoidance::SensorInit()
 }
 
 void JetsonAvoidance::DistanceReadCB() {
-  uint16_t distance_val;
-  uint8_t distance_indx = 0;
-  sensor_msgs::msg::LaserScan obs;
-  // px4_msgs::msg::ObstacleDistance obs;
-  // Convert distance cm to meters
-  const float cm_to_m = 0.01;
+    sensor_msgs::msg::LaserScan obs;
+    // px4_msgs::msg::ObstacleDistance obs;
+    // Convert distance cm to meters
+    int num_bins = 8 * _num_sens;
+    uint8_t obstacle_array_indx = 0;
+    const float cm_to_m = 0.01;
 
-  // In 8x8 ranging mode the FoV is ~43 degrees, each of the 8 elements increment is 5 deg to divide by 360 evenly
-  obs.angle_min = -0.35; //-20.0 degrees
-  obs.angle_increment = 0.087; // 5 degrees
-  obs.angle_max = obs.angle_min + 0.087;
+    // In 8x8 ranging mode the FoV is ~43 degrees, each of the 8 elements increment is 5 deg to divide by 360 evenly
+    obs.angle_min = -0.35; //-20.0 degrees
+    obs.angle_increment = 0.087; // 5 degrees (0.087 radians)
+    obs.angle_max = obs.angle_min + (num_bins - 1) * obs.angle_increment;
 
-  obs.scan_time = 0.5;
-  obs.time_increment = 0.0;
+    obs.scan_time = 0.5;
+    obs.time_increment = 0.0;
 
-  // Sensor limits in meters
-  obs.range_min = 0.05;
-  obs.range_max = 4.0;
-  vl53l5cx_check_data_ready(&_config, &_data_ready);
-  
-  obs.ranges.resize(8);
-  obs.intensities.resize(8);
-  // Set the distances outside of the sensor field of view as "unknown/not used"
-  /*for (uint8_t i = _obs_array_offset; i < _obs_array_offset + 17; ++i){
-    obs.ranges[i] = cm_to_m * static_cast<float>(_OUT_OF_RANGE);
+    // Sensor limits in meters
+    obs.range_min = 0.05;
+    obs.range_max = 4.0;
+    obs.ranges.resize(num_bins);
+    obs.intensities.resize(num_bins);
 
-  }*/
-  // Collect ranging results array from the VL53L5CX
 
-  if(_data_ready) {
-    vl53l5cx_get_ranging_data(&_config, &_results);
-    // Extract the middle row since this is a 3D rangefinder, but PX4 obstacle dist array is 2D
-    for(int index = _array_vertical_slice; index > (_array_vertical_slice - _zone_elements); --index) {
-      /* Slicing the 8x8 array in half, we roughly get 23-39 as the middle two rows. 
-        Start at lower slice since it is better to get a slightly upward distance upward 
-	above the frame's horizon if we are pitched forward (and the SPAD array zones are
-       	flipped across X and Y axis, so lower SPAD slices detect objects physically higher)
-      */
-      distance_indx = _array_vertical_slice - index;
+    for(uint8_t i = 0; i < static_cast<uint8_t>(_num_sens); ++i) {
+      _tca9548a_ptr->openChannel(i);
+      uint16_t distance_val;
+      uint8_t distance_indx = 0;
 
-      // Determine the signal quality first, then read the ranging result (or set to UINT16_MAX)
-      _signal_qual[distance_indx] = _results.target_status[VL53L5CX_NB_TARGET_PER_ZONE*index];
+      vl53l5cx_check_data_ready(&_config, &_data_ready);
+
+
+      // Set the distances outside of the sensor field of view as "unknown/not used"
+      /*for (uint8_t i = _obs_array_offset; i < _obs_array_offset + 17; ++i){
+        obs.ranges[i] = cm_to_m * static_cast<float>(_OUT_OF_RANGE);
+
+      }*/
+      // Collect ranging results array from the VL53L5CX
+
+      if(_data_ready) {
+        vl53l5cx_get_ranging_data(&_config, &_results);
+        // Extract the middle row since this is a 3D rangefinder, but PX4 obstacle dist array is 2D
+        for(int index = _array_vertical_slice; index > (_array_vertical_slice - _zone_elements); --index) {
+          /* Slicing the 8x8 array in half, we roughly get 23-39 as the middle two rows.
+            Start at lower slice since it is better to get a slightly upward distance upward
+	    above the frame's horizon if we are pitched forward (and the SPAD array zones are
+       	    flipped across X and Y axis, so lower SPAD slices detect objects physically higher)
+          */
+          distance_indx = _array_vertical_slice - index;
+
+          // Determine the signal quality first, then read the ranging result (or set to UINT16_MAX)
+          _signal_qual[distance_indx] = _results.target_status[VL53L5CX_NB_TARGET_PER_ZONE*index];
+
+          switch(_signal_qual[distance_indx]) {
+
+	    case 0:
+	      _confidence_score = 25;
+              RCLCPP_WARN(this->get_logger(), "Ranging not updated");
+	      break;
+          case 4:
+	      _confidence_score = 50;
+              RCLCPP_INFO(this->get_logger(), "Target consistency failed");
+	      break;
+
+            // Range valid.
+            case 5:
+	      _confidence_score = 100;
+              RCLCPP_INFO(this->get_logger(), "Target detected");
+	      break;
+
+	    case 6:
+	      _confidence_score = 50;
+              RCLCPP_INFO(this->get_logger(), "Wrap around not performed");
+	      break;
+
+	    case 9:
+	      _confidence_score = 50;
+              RCLCPP_INFO(this->get_logger(), "Range valid with large pulse");
+	      break;
+
+	    // No previous target detected+range valid
+	    case 10:
+	      _confidence_score = 50;
+              RCLCPP_INFO(this->get_logger(), "Range valid, no target detected previously");
+	      break;
+
+	    case 12:
+	      _confidence_score = 50;
+              RCLCPP_INFO(this->get_logger(), "Target blurred");
+	      break;
+	    // Ignore since if the target is removed from fov, the buffer will not be zeroed out = stale data
+	    case 255:
+	      _confidence_score = 25;
+              RCLCPP_WARN(this->get_logger(), "No target detected");
+	      break;
+
+	    // Range quality invalid
+	    default:
+	      _confidence_score = 0;
+              RCLCPP_WARN(this->get_logger(), "WARNING: Range quality invalid: %hhu", _signal_qual[distance_indx]);
+	      break;
+
+          } // End switch
+
+          // Set to out of range if distance value returns invaild or inconsistent range
+          if (_confidence_score < 50) {
+      	    distance_val = _OUT_OF_RANGE;
+          }
+          else {
+      	    distance_val = round(_results.distance_mm[VL53L5CX_NB_TARGET_PER_ZONE*index] * 0.1);
+          }
+
+          // Place the results in the array for this sensor's zones
+          obs.ranges[distance_indx + obstacle_array_indx] = static_cast<float>(distance_val) * cm_to_m;
+        } // End for
+
+
+      } // End if
+
+      _tca9548a_ptr->closeChannel(i);
+
+      // Move to next sensor's section of the array (8 zones per sensor)
+      obstacle_array_indx += 8;
+
+    }// End for
     
-      switch(_signal_qual[distance_indx]) {
-
-	case 0:
-	   _confidence_score = 25;
-           RCLCPP_WARN(this->get_logger(), "Ranging not updated");
-	   break;
-       case 4:
-	   _confidence_score = 50;
-           RCLCPP_INFO(this->get_logger(), "Target consistency failed");
-	   break;
-      
-        // Range valid. 
-        case 5:
-	   _confidence_score = 100;
-           RCLCPP_INFO(this->get_logger(), "Target detected");
-	   break;
-          
-	case 6:
-	   _confidence_score = 50;
-           RCLCPP_INFO(this->get_logger(), "Wrap around not performed");
-	   break;
-
-	case 9:
-	   _confidence_score = 50;
-           RCLCPP_INFO(this->get_logger(), "Range valid with large pulse");
-	   break;
-	
-	// No previous target detected+range valid
-	case 10:
-	   _confidence_score = 50;
-           RCLCPP_INFO(this->get_logger(), "Range valid, no target detected previously");
-	   break;
-
-	case 12:
-	   _confidence_score = 50;
-           RCLCPP_INFO(this->get_logger(), "Target blurred");
-	   break;
-	// Ignore since if the target is removed from fov, the buffer will not be zeroed out = stale data
-	case 255:
-	   _confidence_score = 25;
-           RCLCPP_WARN(this->get_logger(), "No target detected");
-	   break;
-
-	// Range quality invalid
-	default:
-	   _confidence_score = 0;
-           RCLCPP_WARN(this->get_logger(), "WARNING: Range quality invalid: %hhu", _signal_qual[distance_indx]);
-	   break;
-
-      } // End switch
-
-      // Set to out of range if distance value returns invaild or inconsistent range
-      if (_confidence_score < 50) {
-      	distance_val = _OUT_OF_RANGE;
-      }
-      else {
-      	distance_val = round(_results.distance_mm[VL53L5CX_NB_TARGET_PER_ZONE*index] * 0.1); 
-      }
-   
-      // Place the results in the array
-      obs.ranges[distance_indx] = static_cast<float>(distance_val) * cm_to_m;
-    
-    } // End for
-
     obs.header.stamp = this->get_clock()->now(); 
     obs.header.frame_id = _frame_id; 
 
     _obs_distance_msg->publish(obs);
-
-
-  } // End if
 
 }
 

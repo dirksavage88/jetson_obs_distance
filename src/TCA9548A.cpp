@@ -1,4 +1,5 @@
 #include "TCA9548A.h"
+#include <cerrno>
 
 /**
  * @brief this method opens i2c port
@@ -6,7 +7,7 @@
  * @param i2c_addr salve address
  * @return 1 on success, -1s on failure
  */
-TCA9548A::TCA9548A(uint8_t i2c_bus, uint8_t i2c_addr) {
+TCA9548A::TCA9548A(uint8_t i2c_bus, uint8_t i2c_addr) : _channels(0x00) {
     char device[32];
     address = i2c_addr;
     snprintf(device, sizeof(device), "/dev/i2c-%u", i2c_bus); // creating device address buffer
